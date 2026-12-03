@@ -3,9 +3,11 @@
 
 背景
 ----
-主界面左上角「领取任务>>」打开「任务清单」，面板里第一条就是每周重置的秘境
-挑战 ``【秘境】<副本名>-史诗N``（金橙色边框，其余条目是紫/蓝框）。接取后
-左侧任务追踪栏出现该条目，之后每次开打都走同一条链路：
+主界面左上角「领取任务>>」打开「任务清单」，里面按区域分组列出悬赏 / 地下城等
+条目，每周重置的秘境挑战是 ``【秘境】<副本名>-史诗N``（金橙色边框，其余条目是紫/蓝框）。
+**列表是可滚动的长列表，秘境不一定在首屏**（2026-12-03 复核：首屏 5 条全是悬赏与地下城，
+第 5 条还被面板下沿截断），所以 ``find_quest_in_list`` 会逐屏下滑再判「没找到」。
+接取后左侧任务追踪栏出现该条目，之后每次开打都走同一条链路：
 
     点追踪条目 → 任务详情弹窗「前往」→ 副本详情页「前往」→ 进入战斗（挂机自动打）
 
@@ -93,7 +95,7 @@ BLUESTACK_TOOL = PROJECT_ROOT / "scripts" / "bluestack-tool.py"
 EMULATOR_PROBE_TIMEOUT = 60  # 调 bluestack-tool status 探测实例状态的超时（秒）
 
 # —— 坐标（基准 720x1280 / 320dpi）——
-ENTRY_QUEST_LIST = (50, 99)  # 主界面「领取任务>>」
+ENTRY_QUEST_LIST = (50, 99)  # 主界面「领取任务>>」（仅在左侧追踪栏为空时可用）
 TRACK_CLICK_X = 150  # 任务追踪条目的点击 x（y 由 OCR 定位）
 DIALOG_ACTION = (359, 865)  # 任务详情弹窗底部按钮（「接受任务」/「前往」）
 DUNGEON_GO = (359, 921)  # 副本详情页「前往」
@@ -104,6 +106,14 @@ CHAR_ENTER = (359, 571)  # 角色选择页「进入游戏」
 TRACK_BOX = (0, 60, 300, 260)  # 左侧任务追踪栏
 TRACK_MARKERS = ("通关", "史诗")  # 任务条目被 OCR 拆行时的定位词（只用副本无关的稳定词）
 LIST_BOX = (150, 300, 540, 950)  # 任务清单条目区（排除标题栏）
+# 任务清单是**按区域分组、可滚动**的长列表：面板一次只显示 5 条，第 5 条常被下沿截断，
+# 底部还有「切换区域」按钮（2026-12-03 复核 2026-10-05 截图「任务清单(亡灵之地)」）。
+# 秘境条目经常排在首屏之外，所以必须逐屏下滑后再判「没找到」。
+LIST_SCROLL_PAGES = 3  # 首屏之外最多再翻几屏
+LIST_SCROLL_FROM = (360, 850)  # 翻页手势起点（落在条目区内、避开底部「切换区域」）
+LIST_SCROLL_TO = (360, 380)  # 翻页手势终点
+LIST_SCROLL_DURATION_MS = 400  # 手势时长：太短会变成 fling、直接甩过好几条
+LIST_SCROLL_SETTLE_SECONDS = 1.2  # 翻页后等列表停稳再截图
 GIFT_BOX = (600, 290, 720, 380)  # 主世界专属：「礼包」按钮
 TOP_BOX = (0, 0, 720, 84)  # 顶部标题区（副本名 / 波次计数）
 
@@ -289,6 +299,25 @@ def tap(x: int, y: int, wait: float = 1.2) -> None:
     """
     adb("shell", "input", "tap", str(x), str(y))
     time.sleep(wait)
+
+
+def scroll_list_once() -> None:
+    """把「任务清单」条目区向下翻一屏。
+
+    只在 :func:`find_quest_in_list` 里使用；手势落在条目区内部，避开面板底部的
+    「切换区域」按钮，时长刻意放慢以免变成 fling 甩过目标条目。
+    """
+    adb(
+        "shell",
+        "input",
+        "swipe",
+        str(LIST_SCROLL_FROM[0]),
+        str(LIST_SCROLL_FROM[1]),
+        str(LIST_SCROLL_TO[0]),
+        str(LIST_SCROLL_TO[1]),
+        str(LIST_SCROLL_DURATION_MS),
+    )
+    time.sleep(LIST_SCROLL_SETTLE_SECONDS)
 
 
 def screenshot(name: str, image_dir: Path) -> Path:
@@ -1020,6 +1049,33 @@ class SoulLandRunner:
             return True
         return self.accept_from_list()
 
+    def find_quest_in_list(self) -> Optional[Dict]:
+        """在「任务清单」里逐屏查找「【秘境】」条目。
+
+        任务清单是**按区域分组、可滚动**的长列表（2026-12-03 复核 2026-10-05 的
+        ``quest_list.png``：标题「任务清单(亡灵之地)」、一屏只显示 5 条且第 5 条被
+        面板下沿截断、底部另有「切换区域」按钮）。旧实现只读首屏一帧，秘境条目
+        排在首屏之外时永远找不到 —— 2026-09-28 起连续 11 周都是
+        「任务清单里没找到秘境条目」，而清单其实已经正常打开了。
+
+        Returns:
+            Optional[Dict]: 命中的 OCR 条目（坐标为当前屏，可直接点击）；
+                翻满 ``LIST_SCROLL_PAGES`` 屏仍未命中则返回 ``None``。
+        """
+        frame = self.frame.refresh("quest_list")
+        for page in range(LIST_SCROLL_PAGES + 1):
+            entry = frame.find(QUEST_LIST_KEYWORD, LIST_BOX)
+            if entry is not None:
+                if page:
+                    logger.info(f"✅ 第 {page + 1} 屏找到「{QUEST_LIST_KEYWORD}」条目")
+                return entry
+            if page == LIST_SCROLL_PAGES:
+                break
+            logger.info(f"📜 任务清单第 {page + 1} 屏没有「{QUEST_LIST_KEYWORD}」，向下翻一屏")
+            scroll_list_once()
+            frame = self.frame.refresh(f"quest_list_p{page + 1}")
+        return None
+
     def accept_from_list(self) -> bool:
         """打开任务清单，接取第一条含「秘境」的任务。
 
@@ -1037,10 +1093,12 @@ class SoulLandRunner:
                 return False
             tap(*entry_point, wait=3)
 
-            frame = self.frame.refresh("quest_list")
-            entry = frame.find(QUEST_LIST_KEYWORD, LIST_BOX)
+            entry = self.find_quest_in_list()
             if not entry:
-                logger.warning("⚠️ 任务清单里没找到「秘境」条目")
+                logger.warning(
+                    f"⚠️ 任务清单里没找到「{QUEST_LIST_KEYWORD}」条目"
+                    f"（已翻 {LIST_SCROLL_PAGES + 1} 屏）"
+                )
                 continue
 
             logger.info(f"👆 点击任务条目: {entry['text']!r} @ {entry['center']}")
@@ -1075,15 +1133,22 @@ class SoulLandRunner:
             frame: 当前帧。
 
         Returns:
-            Optional[Tuple[int, int]]: 入口坐标；定位不到时，若追踪栏为空
-                则回落到固定坐标，否则返回 ``None``。
+            Optional[Tuple[int, int]]: 入口坐标；定位不到时，**只有追踪栏完全为空**
+                才回落到固定坐标，否则返回 ``None``（宁可不点，也不要把追踪栏
+                第一条任务当成入口点开）。
         """
         item = frame.find("领取任务", (0, 60, 240, 320))
         if item:
             return item["center"]
-        if not frame.has(QUEST_KEYWORD, TRACK_BOX):
-            return ENTRY_QUEST_LIST
-        return None
+        # 追踪栏只要还挂着任何任务条目，就**不能**用空栏兜底坐标：
+        # y≈99 恰好压在第一条追踪条目的中段。2026-11-30 实测追踪栏被 4 条
+        # 悬赏（通关5/1次权力高塔…）占满、「领取任务」入口被挤掉，兜底坐标
+        # 点开的是「【悬赏】权力高塔」详情弹窗（见当日 quest_list.png），
+        # 任务清单根本没打开，却只报「没找到秘境条目」，方向被误导了两个月。
+        if frame.find_any(TRACK_MARKERS, TRACK_BOX):
+            logger.warning("⚠️ 左侧追踪栏已被其它任务占满，「领取任务」入口需人工确认")
+            return None
+        return ENTRY_QUEST_LIST
 
     def claim_and_take_next(self) -> bool:
         """交付已完成的任务，并接取下一层。
