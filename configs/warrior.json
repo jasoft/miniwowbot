@@ -36,7 +36,7 @@
             { "name": "战争剧院", "selected": true }
         ],
         "风暴群岛": [
-            { "name": "真理之地", "selected": false },
+            { "name": "真理之地", "selected": true },
             { "name": "预言神殿", "selected": false },
             { "name": "海底王宫", "selected": false },
             { "name": "泰坦密室", "selected": false },
