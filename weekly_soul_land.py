@@ -103,8 +103,24 @@ NAV_BATTLE = (362, 1245)  # 底部导航「战斗」（也用来关面板）
 CHAR_ENTER = (359, 571)  # 角色选择页「进入游戏」
 
 # —— 识别区域 ——
-TRACK_BOX = (0, 60, 300, 260)  # 左侧任务追踪栏
+TRACK_BOX = (0, 60, 300, 260)  # 左侧任务追踪栏（判「秘境是否已挂上」用）
 TRACK_MARKERS = ("通关", "史诗")  # 任务条目被 OCR 拆行时的定位词（只用副本无关的稳定词）
+# 「领取任务>>」的搜索框。入口挂在追踪条目**下方**，会随条目数整体下移 ——
+# 2026-12-07 真机实测：0 条 y≈108、1 条 y≈188、3 条 y≈342；**4 条时整条不渲染**
+# （全屏 OCR 37 条文本里没有它）。旧搜索框上界 320 恰好卡在 3 条时的入口之下，
+# 于是「3 条也找不到、4 条更没有」，任务清单永远打不开。
+ENTRY_BOX = (0, 60, 290, 430)
+ENTRY_TEXT = "领取任务"
+# 清栏时要知道「追踪栏里都有哪几条」：4 条时最后一条已落到 y≈353，
+# 超出 TRACK_BOX（y≤260），所以单独给一个更高的条目搜索框。
+TRACK_ITEM_BOX = (0, 60, 300, 390)
+TRACK_ITEM_MARKERS = ("通关", "击败", "史诗", "悬赏")
+# 追踪条目的详情弹窗：标题在 y≈430、按钮在 y≈865（2026-12-07 实拍坐标）
+DIALOG_BOX = (40, 400, 680, 900)
+TRACK_CLAIM_TEXT = "完成"  # 已完成待领取的条目，详情底部按钮恰好是「完成」
+# 领奖前必须排除的「要花钱」弹窗文案：宁可不清栏，也不能误点付费完成
+TRACK_SPEND_KEYWORDS = ("钻石", "立即完成", "花费", "购买")
+TRACK_CLAIM_MAX = 3  # 一轮最多领掉几条（够腾出入口即可，别把追踪栏清空改变游戏状态）
 LIST_BOX = (150, 300, 540, 950)  # 任务清单条目区（排除标题栏）
 # 任务清单是**按区域分组、可滚动**的长列表：面板一次只显示 5 条，第 5 条常被下沿截断，
 # 底部还有「切换区域」按钮（2026-12-03 复核 2026-10-05 截图「任务清单(亡灵之地)」）。
@@ -445,6 +461,37 @@ class Frame:
         """
         for item in self.items:
             if item["score"] < min_score or keyword not in item["text"]:
+                continue
+            if box is not None:
+                x1, y1, x2, y2 = box
+                cx, cy = item["center"]
+                if not (x1 <= cx <= x2 and y1 <= cy <= y2):
+                    continue
+            return item
+        return None
+
+    def find_exact(
+        self,
+        text: str,
+        box: Optional[Sequence[int]] = None,
+        min_score: float = 0.6,
+    ) -> Optional[Dict]:
+        """按**完全相等**查找文本（去首尾空白后比较）。
+
+        ``find()`` 是子串匹配，用它找弹窗按钮会把「已完成」「完成度」之类一起命中 ——
+        清栏时要判断"这条追踪任务的按钮是不是可领奖的「完成」"，必须全等。
+
+        Args:
+            text: 目标文本（比较前两侧都去空白）。
+            box: ``(x1, y1, x2, y2)`` 限定搜索区域；``None`` 表示整屏。
+            min_score: 置信度下限。
+
+        Returns:
+            Optional[Dict]: 命中的 OCR 项；未命中返回 ``None``。
+        """
+        target = (text or "").strip()
+        for item in self.items:
+            if item["score"] < min_score or (item["text"] or "").strip() != target:
                 continue
             if box is not None:
                 x1, y1, x2, y2 = box
@@ -1063,17 +1110,24 @@ class SoulLandRunner:
                 翻满 ``LIST_SCROLL_PAGES`` 屏仍未命中则返回 ``None``。
         """
         frame = self.frame.refresh("quest_list")
+        seen: List[str] = []
         for page in range(LIST_SCROLL_PAGES + 1):
             entry = frame.find(QUEST_LIST_KEYWORD, LIST_BOX)
             if entry is not None:
                 if page:
                     logger.info(f"✅ 第 {page + 1} 屏找到「{QUEST_LIST_KEYWORD}」条目")
                 return entry
+            # 记下这一屏所有「【…】」标题：下一次失败时能一眼分清
+            # 「秘境没刷新出来」与「刷新了但没翻到」，不必再靠人工开模拟器复核。
+            seen.extend(it["text"] for it in frame.find_all("【", LIST_BOX))
             if page == LIST_SCROLL_PAGES:
                 break
             logger.info(f"📜 任务清单第 {page + 1} 屏没有「{QUEST_LIST_KEYWORD}」，向下翻一屏")
             scroll_list_once()
             frame = self.frame.refresh(f"quest_list_p{page + 1}")
+        logger.warning(
+            f"📋 清单里一共看到 {len(seen)} 条任务标题（去重后 {len(set(seen))}）：{seen}"
+        )
         return None
 
     def accept_from_list(self) -> bool:
@@ -1089,7 +1143,14 @@ class SoulLandRunner:
             frame = self.frame.refresh("quest_entry")
             entry_point = self.quest_list_entry_point(frame)
             if entry_point is None:
-                logger.warning("⚠️ 界面上定位不到「领取任务」入口")
+                # 追踪栏挂满时入口根本不渲染，先自己清出一条再重试（不盲点坐标）
+                freed = self.clear_track_for_entry()
+                if freed:
+                    logger.info(f"🧹 已领掉 {freed} 条已完成追踪任务，入口应已腾出，重定位")
+                    frame = self.frame.refresh("quest_entry")
+                    entry_point = self.quest_list_entry_point(frame)
+            if entry_point is None:
+                logger.warning("⚠️ 界面上定位不到「领取任务」入口（追踪栏已占满且无可领条目）")
                 return False
             tap(*entry_point, wait=3)
 
@@ -1126,8 +1187,9 @@ class SoulLandRunner:
     def quest_list_entry_point(self, frame: Frame) -> Optional[Tuple[int, int]]:
         """定位「领取任务>>」入口。
 
-        该入口会被左侧任务追踪栏挤得上下浮动（空追踪栏时在 y≈99，
-        挂着任务时会掉到 y≈187），所以不能写死坐标。
+        该入口挂在追踪条目下方，会随条目数整体下移：空追踪栏时在 y≈108，
+        1 条时 y≈188，3 条时 y≈342（2026-12-07 真机实测），所以不能写死坐标，
+        搜索框也要覆盖到下移后的位置（:data:`ENTRY_BOX`）。
 
         Args:
             frame: 当前帧。
@@ -1137,7 +1199,7 @@ class SoulLandRunner:
                 才回落到固定坐标，否则返回 ``None``（宁可不点，也不要把追踪栏
                 第一条任务当成入口点开）。
         """
-        item = frame.find("领取任务", (0, 60, 240, 320))
+        item = frame.find(ENTRY_TEXT, ENTRY_BOX)
         if item:
             return item["center"]
         # 追踪栏只要还挂着任何任务条目，就**不能**用空栏兜底坐标：
@@ -1145,10 +1207,65 @@ class SoulLandRunner:
         # 悬赏（通关5/1次权力高塔…）占满、「领取任务」入口被挤掉，兜底坐标
         # 点开的是「【悬赏】权力高塔」详情弹窗（见当日 quest_list.png），
         # 任务清单根本没打开，却只报「没找到秘境条目」，方向被误导了两个月。
-        if frame.find_any(TRACK_MARKERS, TRACK_BOX):
-            logger.warning("⚠️ 左侧追踪栏已被其它任务占满，「领取任务」入口需人工确认")
+        if frame.find_any(TRACK_ITEM_MARKERS, TRACK_ITEM_BOX):
+            logger.warning("⚠️ 左侧追踪栏已被其它任务占满，「领取任务」入口不可见")
             return None
         return ENTRY_QUEST_LIST
+
+    def _claim_tracked_item(self, item: Dict) -> bool:
+        """点开一条追踪任务，若已「完成」待领取就领掉它，然后关掉弹窗。
+
+        只认弹窗底部**恰好是**「完成」的按钮；出现「钻石 / 立即完成 / 花费 / 购买」
+        之类文案一律不点 —— 宁可少清一条追踪栏，也不能误触付费完成。
+
+        Args:
+            item: 追踪条目（OCR 项，含 ``center``）。
+
+        Returns:
+            bool: 是否真的领掉了一条（``False`` 表示这条还没完成，或弹窗形态不认识）。
+        """
+        tap(TRACK_CLICK_X, item["center"][1], wait=2.0)
+        detail = self.frame.refresh("track_detail")
+        button = detail.find_exact(TRACK_CLAIM_TEXT, DIALOG_BOX)
+        spendy = any(kw in detail.region_text(DIALOG_BOX) for kw in TRACK_SPEND_KEYWORDS)
+        claimed = False
+        if button is not None and not spendy:
+            tap(*button["center"], wait=2.5)  # 领奖后弹窗会推进到下一条（按钮变「接受任务」）
+            claimed = True
+            logger.info(f"🎁 领掉已完成追踪任务: {item['text']!r} @ {item['center']}")
+        elif button is not None:
+            logger.warning("⚠️ 追踪任务详情里出现付费文案，放弃领取以免误触消费")
+        self.reset_view(rounds=2)  # 用底部「战斗」页签关弹窗，绝不用系统返回键
+        return claimed
+
+    def clear_track_for_entry(self) -> int:
+        """领掉追踪栏里已完成的任务，腾出「领取任务>>」入口的位置。
+
+        2026-12-07 真机实测：追踪栏最多渲染 4 条，挂满后「领取任务>>」**整条不渲染**
+        （全屏 OCR 37 条文本里没有它），任务清单因此永远打不开 —— 这是 11-30 与
+        12-07 两周失败的直接原因。领掉任意一条后条目上移，入口随即出现在
+        (49, 342)（3 条时的位置）。
+
+        Returns:
+            int: 实际领掉的条数；``0`` 表示一条都清不掉，调用方应放弃。
+        """
+        claimed = 0
+        tried: set[str] = set()
+        for _ in range(TRACK_CLAIM_MAX):
+            frame = self.frame.refresh("track_clear")
+            if frame.find(ENTRY_TEXT, ENTRY_BOX):
+                break
+            hits = sorted(
+                frame.find_any(TRACK_ITEM_MARKERS, TRACK_ITEM_BOX),
+                key=lambda d: d["center"][1],
+            )
+            target = next((h for h in hits if h["text"] not in tried), None)
+            if target is None:
+                break
+            tried.add(target["text"])
+            if self._claim_tracked_item(target):
+                claimed += 1
+        return claimed
 
     def claim_and_take_next(self) -> bool:
         """交付已完成的任务，并接取下一层。
