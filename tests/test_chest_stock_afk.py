@@ -174,9 +174,11 @@ def test_open_chests_supplements_before_opening(monkeypatch):
     result = manager._open_chests("亡灵宝箱")
 
     assert order == ["ensure:亡灵宝箱"], "开箱前必须先补存量"
-    assert calls["clicks"][:3] == ["主城", "宝库", "亡灵宝箱"], (
-        f"补完存量后应照常走原开箱链路，实际点击序列={calls['clicks']}"
-    )
+    assert calls["clicks"][:3] == [
+        "主城",
+        "宝库",
+        "亡灵宝箱",
+    ], f"补完存量后应照常走原开箱链路，实际点击序列={calls['clicks']}"
     # 读不到「开启10次」时开箱返回 False，但补充动作已经发生
     assert result is False
 
@@ -191,8 +193,7 @@ def test_afk_heartbeat_below_watchdog_threshold():
         f"{WATCHDOG_LOG_IDLE_TIMEOUT_SECONDS}s，挂机会被判僵死并重启模拟器。"
     )
     assert poll < WATCHDOG_LOG_IDLE_TIMEOUT_SECONDS, (
-        f"轮询片长 {poll}s 不小于看门狗阈值，"
-        f"单片就足以让看门狗看不到心跳。"
+        f"轮询片长 {poll}s 不小于看门狗阈值，" f"单片就足以让看门狗看不到心跳。"
     )
 
 
@@ -222,7 +223,11 @@ def test_afk_aborts_when_game_left_foreground(monkeypatch):
     """挂机期间游戏被顶到后台必须立刻中止，而不是空等半小时。"""
     manager, _ = _make_manager(monkeypatch)
     now = {"t": 0.0}
-    monkeypatch.setattr(auto_dungeon_daily, "sleep", lambda *a, **k: now.__setitem__("t", now["t"] + (a[0] if a else 0)))
+    monkeypatch.setattr(
+        auto_dungeon_daily,
+        "sleep",
+        lambda *a, **k: now.__setitem__("t", now["t"] + (a[0] if a else 0)),
+    )
     monkeypatch.setattr(auto_dungeon_daily.time, "time", lambda: now["t"])
     monkeypatch.setattr(auto_dungeon_daily, "is_game_foreground", lambda *a, **k: False)
 
@@ -258,9 +263,9 @@ def test_read_chest_stock_bypasses_ocr_similar_cache(monkeypatch):
     manager, _ = _make_manager(monkeypatch, texts=stale)
     monkeypatch.setattr(auto_dungeon_daily, "find_all_texts", fake_find_all_texts)
 
-    assert manager._read_chest_stock("亡灵宝箱") == 410, (
-        "存量被 OCR 相似缓存顶成了旧值 —— 挂机会白烧 30 分钟且看不出原因"
-    )
+    assert (
+        manager._read_chest_stock("亡灵宝箱") == 410
+    ), "存量被 OCR 相似缓存顶成了旧值 —— 挂机会白烧 30 分钟且看不出原因"
     assert seen and seen[0].get("use_cache") is False, "存量读取必须显式 use_cache=False"
 
 
@@ -274,6 +279,38 @@ def test_zero_growth_after_afk_logs_warning(monkeypatch, caplog):
     with caplog.at_level("WARNING", logger="auto_dungeon_daily"):
         manager._ensure_chest_stock("亡灵宝箱")
 
-    assert any("存量未增长" in record.getMessage() for record in caplog.records), (
-        f"零增长时没有任何告警，实际日志={[r.getMessage() for r in caplog.records]}"
-    )
+    assert any(
+        "存量未增长" in record.getMessage() for record in caplog.records
+    ), f"零增长时没有任何告警，实际日志={[r.getMessage() for r in caplog.records]}"
+
+
+def test_read_chest_stock_retries_after_partial_ocr(monkeypatch):
+    """第一次读到的宝库区域残缺（没有「主城」）时必须重读，而不是当天放弃开箱。
+
+    2026-12-07 06:55 实测：挂机 1800 秒结束后的第一次 OCR 撞上容器冷启动，
+    耗时 23.17 秒却只识别出 **1 条**文本「宝库」（底部导航的「主城」没识别到），
+    于是被判「未能进入宝库」→ 当天 5 次开箱直接放弃 + 误发「每日任务未完成」。
+    容器热起来后紧接着的读取正常，所以重读即可恢复。
+
+    改前 ``_read_chest_stock`` 只尝试一次就返回 ``None``，本断言失败
+    （失败落在返回值上，不是 AttributeError）。
+    """
+    manager, calls = _make_manager(monkeypatch, texts=VAULT_PANEL_TEXTS)
+    tries = {"主城": 0}
+    cache_flags: list = []
+
+    def flaky_find_and_click(text, **kwargs):
+        calls["clicks"].append(text)
+        cache_flags.append(kwargs.get("use_cache"))
+        if text == "主城":
+            tries["主城"] += 1
+            return tries["主城"] > 1  # 第一次残缺结果里没有「主城」
+        return True
+
+    monkeypatch.setattr(auto_dungeon_daily, "find_text_and_click_safe", flaky_find_and_click)
+
+    assert manager._read_chest_stock("亡灵宝箱") == 504, "首次读到残缺结果后必须重读并读到存量"
+    assert tries["主城"] >= 2, "必须重试过「主城」"
+    assert cache_flags and all(
+        flag is False for flag in cache_flags
+    ), "重试必须 use_cache=False —— 残缺结果已被缓存，复用缓存会二次失败"

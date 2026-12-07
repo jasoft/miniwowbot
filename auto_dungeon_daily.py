@@ -197,6 +197,16 @@ CHEST_AFK_HEARTBEAT_SECONDS = 60
 # 读取存量前进入宝库的面板渲染等待秒数
 CHEST_VAULT_SETTLE_SECONDS = 2.0
 
+# 进入「主城 → 宝库」的尝试次数上限。
+# 2026-12-07 06:55 实测：挂机 1800 秒结束后**第一次** OCR 读取耗时 23.17 秒
+# （AutoStopProxy 的空闲回收阈值恰好也是 30 分钟，与挂机时长撞在同一秒，
+# 请求撞上容器冷启动），返回的却是一份**残缺结果** —— 整个区域只识别出
+# 「宝库」1 条文本，底部导航的「主城」没识别到，于是被判「未能进入宝库」，
+# 当天 5 次开箱直接放弃并误发「每日任务未完成」。容器热起来后紧接着的读取
+# 就是正常的，所以重读即可恢复；但重读必须绕开 OCR 缓存（残缺结果已被缓存，
+# dhash 相同会被直接命中 —— 实测 1.4 秒后的第二次尝试正是这样二次失败的）。
+CHEST_VAULT_ENTER_ATTEMPTS = 3
+
 # ====== 灵魂之塔签到 ======
 
 # 主界面右侧的活动入口文字（实际为「灵魂之塔II」，OCR 偶发读成
@@ -2391,6 +2401,38 @@ class DailyCollectManager:
             back_to_main()
             return False
 
+    def _enter_vault(self) -> bool:
+        """进入「主城 → 宝库」，失败时有界重试。
+
+        为什么要重试（2026-12-07 真机证据链）：
+
+        1. 日志：挂机结束时（06:55:19）之后的第一次 OCR 读取耗时 **23.17 秒**
+           （当天其余两次慢读只有 2.4/2.8 秒，三个月里没有第三个 20 秒以上的读数）；
+        2. 缓存：那次读取的结果只识别出 **1 条**文本「宝库」，而同一区域正常应该有
+           底部导航若干条（全屏读里「主城」稳定落在 (655,1212)，就在该区域内）；
+        3. 时间线：AutoStopProxy 的空闲回收阈值正是 30 分钟，与 ``CHEST_AFK_SECONDS``
+           撞在同一秒 —— 容器刚被停掉，请求撞上冷启动，热起来之前的那一帧不可信。
+
+        重读必须 ``use_cache=False``：那份残缺结果已经写进 OCR 缓存，dhash 相同会被
+        直接命中 —— 实测 06:55:43 的第二次尝试就是这样 1.4 秒返回同样结果、二次失败。
+
+        Returns:
+            bool: 是否成功进入宝库。
+        """
+        for attempt in range(1, CHEST_VAULT_ENTER_ATTEMPTS + 1):
+            back_to_main()
+            if find_text_and_click_safe(
+                "主城", regions=[9], use_cache=False
+            ) and find_text_and_click_safe("宝库", regions=[9], use_cache=False):
+                return True
+            if attempt < CHEST_VAULT_ENTER_ATTEMPTS:
+                self.logger.warning(
+                    "⚠️ 第 %d/%d 次未能进入宝库，重读（OCR 冷启动可能返回残缺结果）",
+                    attempt,
+                    CHEST_VAULT_ENTER_ATTEMPTS,
+                )
+        return False
+
     def _read_chest_stock(self, chest_name: str) -> Optional[int]:
         """进宝库读取指定宝箱的当前存量。
 
@@ -2415,10 +2457,7 @@ class DailyCollectManager:
             （None 表示"读不到"，不是"存量为 0"，调用方必须区别对待）。
         """
         back_to_main()
-        if not (
-            find_text_and_click_safe("主城", regions=[9])
-            and find_text_and_click_safe("宝库", regions=[9])
-        ):
+        if not self._enter_vault():
             self.logger.warning("⚠️ 未能进入宝库，读不到%s存量", chest_name)
             return None
         sleep(CHEST_VAULT_SETTLE_SECONDS, "等待宝库面板渲染")
@@ -2581,9 +2620,8 @@ class DailyCollectManager:
         back_to_main()
         try:
             if not (
-                find_text_and_click_safe("主城", regions=[9])
-                and find_text_and_click_safe("宝库", regions=[9])
-                and find_text_and_click_safe(chest_name, regions=[4, 5, 6, 7, 8])
+                self._enter_vault()
+                and find_text_and_click_safe(chest_name, regions=[4, 5, 6, 7, 8], use_cache=False)
             ):
                 self.logger.warning(f"⚠️ 未能进入宝库或未找到「{chest_name}」，本次不记录完成")
                 back_to_main()
