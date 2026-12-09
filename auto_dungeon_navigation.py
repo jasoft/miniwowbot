@@ -72,6 +72,30 @@ CHARACTER_SELECTION_FOREGROUND_CHECK_INTERVAL_SECONDS = 5.0
 #: ``start_app`` 后约 5~6 秒游戏才把 Activity 显示到前台。
 CHARACTER_SELECTION_FOREGROUND_LOST_LIMIT = 4
 
+#: 等待角色选择界面时，探测「游戏进程是否还活着」的间隔（秒）。
+#:
+#: 为什么需要一条**独立于前台**的判据：前台探测是**采样**，而进程被杀是**瞬态**。
+#: 2026-12-09 06:22 实测：``start_app`` 后游戏 Activity 在 06:22:03.243 显示到前台，
+#: **1.24 秒后**（06:22:04.427~04.432）该 pid 的三条 socket 同时关闭、前台回落 launcher3；
+#: 前台探测间隔是 5 秒，这一秒级的"来过又走"根本采不到样，于是
+#: ``seen_game_foreground`` 始终为 False，:class:`GameNotForegroundError` 的闸门打不开，
+#: 只能盲等满 180 秒（白耗约 3 分钟，并推一条把方向指向"识别失败"的超时告警）。
+#: 直接问一句「进程还在不在」不受采样间隔影响。
+GAME_PROCESS_ALIVE_CHECK_INTERVAL_SECONDS = 5.0
+
+#: 启动游戏后允许「进程尚未出现」的宽限期（秒），期内一律不判死。
+#:
+#: ``start_app`` 到进程真正 fork 出来有秒级延迟（真机实测约 2~3 秒），冷启动更慢；
+#: 宽限期内判"进程不存在"会把**正常启动**误杀成"启动失败"，那是本判据要防的反向错误。
+#: 取 30 秒的依据同 :data:`SCREEN_BROKEN_GRACE_SECONDS`：实测健康轮次的启动窗口
+#: 都在 30 秒内结束，而真故障一旦发生就是"再也不回来"，晚判 30 秒不损失什么。
+GAME_PROCESS_DEAD_GRACE_SECONDS = 30.0
+
+#: 连续多少次「明确探测到游戏进程不存在」才判死。
+#:
+#: 至少 2 次：单次 ``pidof`` 可能撞上 adb 抖动、或正好落在进程重启的瞬态窗口里。
+GAME_PROCESS_DEAD_LIMIT = 2
+
 #: 判定「画面未铺满整屏」时，**黑带**（整行几乎全黑）占全屏横带的比例阈值。
 #:
 #: 2026-11-13 06:06~06:09 实测：模拟器冷启动（guest 06:06:00 才开始启动、06:06:09
@@ -150,6 +174,18 @@ class ScreenRenderBrokenError(TimeoutError):
     """
 
 
+class GameProcessNotRunningError(TimeoutError):
+    """游戏进程已经不存在（启动失败 / 被系统杀掉），继续等待不可能出现角色选择界面。
+
+    与 :class:`GameNotForegroundError` 同样是"感知到不可恢复"，因此也继承
+    :class:`TimeoutError`，复用 ``main_wrapper`` 的「关闭游戏 → 启动游戏 → 等角色选择界面」
+    恢复路径。区别在于判据更强：**不是"游戏不在前台"，而是"进程根本没有"** ——
+    前者可能只是慢启动，后者连 Activity 都不存在，再等多久都不会变。
+
+    判据见 :data:`GAME_PROCESS_DEAD_GRACE_SECONDS` / :data:`GAME_PROCESS_DEAD_LIMIT`。
+    """
+
+
 def get_last_screenshot_error() -> str | None:
     """返回最近一次 ``save_error_screenshot`` 失败的原因。
 
@@ -208,6 +244,54 @@ def is_game_foreground(package: str = GAME_PACKAGE) -> bool | None:
 
     top_package = top[0] if isinstance(top, (tuple, list)) else str(top)
     return bool(top_package) and top_package == package
+
+
+def is_game_process_running(package: str = GAME_PACKAGE) -> bool | None:
+    """判断游戏进程是否还存在（而不是"是否在前台"）。
+
+    为什么需要它：前台探测是**采样**，进程被杀是**瞬态**，两者撞不上。
+    2026-12-09 06:22 实测：游戏 Activity 06:22:03.243 显示到前台，**1.24 秒后**
+    同一 pid 的三条 socket 同时关闭、前台回落 launcher3 —— 5 秒一次的前台探测
+    采不到这段窗口，``seen_game_foreground`` 始终为 False，只能盲等满 180 秒。
+    ``pidof`` 不采样，问一次就是一次真相。
+
+    Returns:
+        bool | None: ``True`` 进程存在；``False`` **明确**不存在（``pidof`` 输出为空）；
+        ``None`` 无法判定（没有设备 / adb 异常 / 返回内容无法解析）。
+        调用方**不要**把 ``None`` 当成 ``False`` —— 探测失败不该触发重启。
+
+    Note:
+        必须把整条命令作为**一个字符串**交给 ``device.shell``：airtest 的
+        ``ADB.shell(cmd)`` 只接受单个参数（chained 到 ``split_cmd`` 再 split），
+        传两个参数会抛 ``TypeError``，被下面的 ``except`` 吞掉后**永远**返回 ``None``
+        —— 判据看着在跑，实际一次都没生效（2026-12-09 体检发现的半成品 bug）。
+
+        命令结尾必须带 ``|| true``：``pidof`` 找不到进程时退出码是 1，而 airtest 的
+        ``shell`` 会把非零退出码变成 ``AdbShellError``。不兜住的话"进程不存在"这条
+        最关键的结论会被当成"探测失败"，同样等于没写。
+    """
+    try:
+        from airtest.core.api import G
+
+        device = getattr(G, "DEVICE", None)
+        if device is None:
+            return None
+        output = device.shell(f"pidof {package} || true")
+    except Exception as e:
+        logger.warning(f"⚠️ 探测游戏进程失败: {type(e).__name__}: {e}")
+        return None
+
+    if output is None:
+        return None
+    text = output.decode("utf-8", "replace") if isinstance(output, bytes) else str(output)
+    text = text.strip()
+    # ``pidof`` 没找到进程时返回空串；找到则返回一个或多个 pid。
+    # 其它任何"有内容但不是 pid"的输出（乱码、adb 报错横幅）一律按无法判定处理。
+    if not text:
+        return False
+    if any(token.isdigit() for token in text.split()):
+        return True
+    return None
 
 
 def describe_foreground() -> str:
@@ -474,6 +558,13 @@ def is_on_character_selection(timeout: int = 30) -> bool:
     次明确探测到它不在前台**时，直接抛 :class:`GameNotForegroundError` 提前结束等待 ——
     此时角色选择界面不可能出现，盲等 180 秒纯属浪费（2026-10-10 实测白耗约 27 分钟）。
 
+    前台探测是**采样**，采不到「来过又走」的瞬态。因此另按
+    ``GAME_PROCESS_ALIVE_CHECK_INTERVAL_SECONDS`` 直接问「游戏进程还在不在」：宽限期
+    ``GAME_PROCESS_DEAD_GRACE_SECONDS`` 之后连续 ``GAME_PROCESS_DEAD_LIMIT`` 次明确探测到
+    进程不存在时，抛 :class:`GameProcessNotRunningError`。2026-12-09 06:22 实测：
+    游戏 Activity 显示了 1.24 秒就随进程一起消失（前台回落 launcher3），5 秒一次的前台
+    探测一次也没采到，脚本盲等满 180 秒才靠超时重启恢复。
+
     另按 ``SCREEN_BROKEN_CHECK_INTERVAL_SECONDS`` 探测**画面是否铺满整屏**：连续
     ``SCREEN_BROKEN_LIMIT`` 次判为"大片黑边 / 画面被压扁"时抛
     :class:`ScreenRenderBrokenError`。2026-11-13 06:06~06:09 实测：界面其实已经画出来了，
@@ -494,6 +585,8 @@ def is_on_character_selection(timeout: int = 30) -> bool:
     Raises:
         GameNotForegroundError: 游戏曾被看到在前台、之后又明确被顶到后台（继承
             ``TimeoutError``，会走 ``main_wrapper`` 已有的「重启游戏」恢复路径）。
+        GameProcessNotRunningError: 宽限期后连续多次探测到游戏**进程不存在**
+            （启动失败 / 被系统杀掉），再等也不会出现角色选择界面。
         ScreenRenderBrokenError: 画面渲染不完整（大片黑边），继续等待不可能自愈
             （同样继承 ``TimeoutError``，复用同一条恢复路径）。
     """
@@ -503,9 +596,11 @@ def is_on_character_selection(timeout: int = 30) -> bool:
     transient_errors: List[str] = []
     last_heartbeat = start_time
     last_foreground_check = start_time
+    last_process_check = start_time
     last_render_check = start_time
     seen_game_foreground = False
     foreground_lost_streak = 0
+    process_dead_streak = 0
     render_broken_streak = 0
 
     while True:
@@ -566,6 +661,37 @@ def is_on_character_selection(timeout: int = 30) -> bool:
                     logger.error(f"❌ {message}")
                     save_error_screenshot("character_selection_foreground_lost")
                     raise GameNotForegroundError(message)
+
+        # 进程感知：前台探测是**采样**（每 5 秒一次），而进程被杀是**瞬态**，两者撞不上。
+        # 2026-12-09 06:22 实测：游戏 Activity 在 06:22:03.243 显示到前台，1.24 秒后
+        # 同一 pid 的三条 socket 同时关闭、前台回落 launcher3 —— 前台探测一次也没采到
+        # ``seen_game_foreground``，上面那道闸门永远打不开，只能盲等满 180 秒。
+        # 「进程还在不在」不采样：问一次就是一次真相，因此单独成一条判据。
+        #
+        # 前 ``GAME_PROCESS_DEAD_GRACE_SECONDS`` 秒**不判死**：``start_app`` 到进程
+        # 真正 fork 出来有秒级延迟（真机约 2~3 秒），宽限期内判"不存在"会把正常启动
+        # 误杀成"启动失败"。``None``（无设备 / adb 抖动）不计数也不清零，保持老行为。
+        if now - start_time >= GAME_PROCESS_DEAD_GRACE_SECONDS:
+            if now - last_process_check >= GAME_PROCESS_ALIVE_CHECK_INTERVAL_SECONDS:
+                last_process_check = now
+                alive = is_game_process_running()
+                if alive is False:
+                    process_dead_streak += 1
+                    logger.warning(
+                        f"⚠️ 未探测到游戏进程（第 {process_dead_streak}/{GAME_PROCESS_DEAD_LIMIT} 次），"
+                        f"前台: {describe_foreground()}"
+                    )
+                    if process_dead_streak >= GAME_PROCESS_DEAD_LIMIT:
+                        message = (
+                            f"游戏进程已不存在：连续 {process_dead_streak} 次探测都没找到 "
+                            f"{GAME_PACKAGE} 的进程（当前前台: {describe_foreground()}），"
+                            "角色选择界面不可能出现，提前结束等待以复用「超时 → 重启游戏」的恢复路径"
+                        )
+                        logger.error(f"❌ {message}")
+                        save_error_screenshot("character_selection_process_dead")
+                        raise GameProcessNotRunningError(message)
+                elif alive is True:
+                    process_dead_streak = 0
 
         # 渲染感知：前台是对的，但**画面本身没铺满屏幕**（大片黑边 / 整体被压扁）时，
         # 模板永远匹配不上 —— 等多久都不会自己变好，因为渲染 surface 的尺寸已经错了。
