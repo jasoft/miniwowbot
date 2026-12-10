@@ -16,8 +16,8 @@ class TestEnsureConnected:
     def test_already_connected_short_circuit(self):
         manager = EmulatorConnectionManager()
         with patch.object(manager, "is_connected", return_value=True) as mock_is_connected, patch.object(
-            manager, "connect"
-        ) as mock_connect:
+            manager, "is_android_booted", return_value=True
+        ), patch.object(manager, "connect") as mock_connect:
             assert manager.ensure_connected("127.0.0.1:5555") is True
             mock_is_connected.assert_called_once()
             mock_connect.assert_not_called()
@@ -25,8 +25,10 @@ class TestEnsureConnected:
     def test_connect_success_without_start_cmd(self):
         manager = EmulatorConnectionManager()
         with patch.object(manager, "is_connected", side_effect=[False, True]) as mock_is_connected, patch.object(
-            manager, "connect", return_value=True
-        ) as mock_connect, patch.object(manager, "_run_start_cmd") as mock_start_cmd:
+            manager, "is_android_booted", return_value=True
+        ), patch.object(manager, "connect", return_value=True) as mock_connect, patch.object(
+            manager, "_run_start_cmd"
+        ) as mock_start_cmd:
             assert manager.ensure_connected("127.0.0.1:5555") is True
             assert mock_connect.called
             mock_start_cmd.assert_not_called()

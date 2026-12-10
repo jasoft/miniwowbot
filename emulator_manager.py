@@ -23,6 +23,14 @@ import adb_runner
 # 但超时保护必须真实生效 —— 见 process_utils 模块 docstring 的管道死锁说明。
 ADB_COMMAND_TIMEOUT = adb_runner.DEFAULT_ADB_TIMEOUT
 
+# 单次探测「Android 是否启动完成」的超时（秒）。
+# 必须明显短于 ADB_COMMAND_TIMEOUT：system_server 还没起来时 adb shell 有概率挂住，
+# 探活不该为此等满 20 秒，否则 6 次重试光探测就能吃掉两分钟。
+ANDROID_BOOT_PROBE_TIMEOUT = 8.0
+
+# 用来判定 Android 用户态是否就绪的系统属性。
+ANDROID_BOOT_COMPLETED_PROP = "sys.boot_completed"
+
 # Windows 上「可执行文件不存在」的 winerror 值（ERROR_FILE_NOT_FOUND）。
 _WINERROR_FILE_NOT_FOUND = 2
 
@@ -179,9 +187,65 @@ class EmulatorConnectionManager:
         return self.get_devices()
 
     def is_connected(self, emulator: str) -> bool:
-        """检查模拟器是否已连接"""
+        """检查模拟器是否已连接
+
+        Args:
+            emulator: 模拟器地址，如 ``'192.168.1.150:5555'``。
+
+        Returns:
+            bool: ``adb devices`` 中该地址的状态为 ``device`` 时返回 True。
+        """
         devices = self.get_devices()
         return emulator in devices and devices[emulator] == "device"
+
+    def is_android_booted(self, emulator: str) -> bool:
+        """检查模拟器的 Android 用户态是否已经启动完成。
+
+        ``adb devices`` 显示 ``device`` **只说明 adbd 已经在 guest 里跑起来**，
+        并不代表 Android 的 ``system_server`` 就绪。冷启动时两者之间有几十秒空窗，
+        这期间任何 ``am`` / ``pm`` / ``input`` 调用都会返回
+        ``cmd: Can't find service: activity``。
+
+        2026-12-10 06:08 实测：06:08:07 adb 报 ``device``，06:08:13 关闭游戏就撞上
+        该错误，mage/warrior 各 3 次重试全废、整轮作废（多花 3 分钟，靠下一轮补跑）。
+
+        Args:
+            emulator: 模拟器地址，如 ``'192.168.1.150:5555'``。
+
+        Returns:
+            bool: ``sys.boot_completed`` 读到 ``1`` 时返回 True；空值、超时、
+                命令失败或 adb 不可用一律返回 False（宁可多等，不要带着未就绪的
+                系统去下命令）。
+        """
+        command = [
+            self.adb_path,
+            "-s",
+            emulator,
+            "shell",
+            "getprop",
+            ANDROID_BOOT_COMPLETED_PROP,
+        ]
+        try:
+            result = adb_runner.run_adb_command(command, timeout=ANDROID_BOOT_PROBE_TIMEOUT)
+        except Exception as exc:
+            if is_missing_executable(exc):
+                self._mark_adb_missing(exc)
+            else:
+                self.logger.warning(f"[Emulator] 探测 Android 启动状态异常: {exc}")
+            return False
+        if result.timed_out:
+            self.logger.warning(
+                f"[Emulator] 探测 {ANDROID_BOOT_COMPLETED_PROP} 超时"
+                f"（>{ANDROID_BOOT_PROBE_TIMEOUT}s），按「未启动完成」处理"
+            )
+            return False
+        if result.returncode != 0:
+            error_detail = result.stderr_text().strip() or result.stdout_text().strip()
+            self.logger.info(
+                f"[Emulator] 探测 {ANDROID_BOOT_COMPLETED_PROP} 失败: {error_detail or '(无输出)'}"
+            )
+            return False
+        return result.stdout_text().strip() == "1"
 
     def connect(self, emulator: str) -> bool:
         """尝试通过 adb connect 连接模拟器"""
@@ -240,15 +304,28 @@ class EmulatorConnectionManager:
             max_wait: 最大等待时间（秒），默认60秒
 
         Returns:
-            bool: 连接成功返回 True
+            bool: 连接成功且 Android 用户态已启动完成返回 True
 
         Raises:
             EmulatorConnectionError: 启动命令为空或执行失败（不可恢复的错误）
+
+        Note:
+            「连接成功」的判据是 **adb 状态为 device 且 ``sys.boot_completed == 1``**。
+            只判前者会让脚本在 system_server 尚未就绪时开工，所有 adb shell 命令
+            都报 ``cmd: Can't find service: activity``（2026-12-10 06:08 实测，
+            整轮 3 分钟作废）。
         """
-        # 快速检查是否已连接
+        # 快速检查：已连接且 Android 已就绪才能直接放行
+        adb_link_up = False
         if self.is_connected(emulator):
-            self.logger.info(f"[Emulator] {emulator} 已连接")
-            return True
+            if self.is_android_booted(emulator):
+                self.logger.info(f"[Emulator] {emulator} 已连接")
+                return True
+            adb_link_up = True
+            self.logger.info(
+                f"[Emulator] {emulator} 的 adb 链路已就绪但 Android 尚未启动完成"
+                f"（{ANDROID_BOOT_COMPLETED_PROP} != 1），先等系统起来再开工"
+            )
 
         # adb 根本不存在时立刻收手：继续 6 轮 × 15 秒只会白等，
         # 最后再报一句「无法连接模拟器」把排查方向彻底带偏
@@ -261,24 +338,12 @@ class EmulatorConnectionManager:
         for attempt in range(max_retries):
             self.logger.info(f"[Emulator] 第 {attempt + 1}/{max_retries} 次尝试连接 {emulator}")
 
-            connect_ok = self.connect(emulator)
-            if connect_ok:
-                # 验证连接
-                if self.is_connected(emulator):
-                    self.logger.info(f"[Emulator] {emulator} 连接验证成功")
-                    return True
-
-            if self.adb_missing:
-                self._log_adb_unavailable()
-                return False
-
-            # 如果还有重试次数，尝试启动模拟器
-            if attempt < max_retries - 1:
-                if not self.start_cmd:
-                    self.logger.error("[Emulator] 未配置启动模拟器命令，无法自动恢复")
-                    raise EmulatorConnectionError("启动模拟器命令未配置，无法自动连接模拟器")
-
-                if connect_ok:
+            connect_ok = False
+            if not adb_link_up:
+                connect_ok = self.connect(emulator)
+                if connect_ok and self.is_connected(emulator):
+                    adb_link_up = True
+                elif connect_ok:
                     # adb connect 本身是成功的，只是设备状态还没到 device（冷启动中）。
                     # 过去这里统一记「连接失败」，与上一行的「[ADB] 已连接」自相矛盾，
                     # 排查时极易误判成「模拟器起了两次」。
@@ -286,20 +351,48 @@ class EmulatorConnectionManager:
                         f"[Emulator] adb connect 成功但设备状态未就绪（非 device，{emulator} 可能仍在启动），"
                         "执行幂等启动命令后继续等待..."
                     )
-                else:
-                    self.logger.info("[Emulator] 连接失败，尝试启动模拟器...")
-                if not self._run_start_cmd():
-                    self.logger.error(f"[Emulator] 启动模拟器命令执行失败: {self.start_cmd}")
-                    raise EmulatorConnectionError(f"无法启动模拟器: {self.start_cmd}")
+
+            if adb_link_up:
+                if self.is_android_booted(emulator):
+                    self.logger.info(f"[Emulator] {emulator} 连接验证成功")
+                    return True
+                self.logger.info(
+                    "[Emulator] 设备已是 device 但 Android 系统尚未启动完成"
+                    f"（{ANDROID_BOOT_COMPLETED_PROP} != 1），继续等待..."
+                )
+
+            if self.adb_missing:
+                self._log_adb_unavailable()
+                return False
+
+            # 如果还有重试次数，尝试启动模拟器
+            if attempt < max_retries - 1:
+                if not adb_link_up:
+                    if not self.start_cmd:
+                        self.logger.error("[Emulator] 未配置启动模拟器命令，无法自动恢复")
+                        raise EmulatorConnectionError("启动模拟器命令未配置，无法自动连接模拟器")
+                    if not connect_ok:
+                        self.logger.info("[Emulator] 连接失败，尝试启动模拟器...")
+                    if not self._run_start_cmd():
+                        self.logger.error(f"[Emulator] 启动模拟器命令执行失败: {self.start_cmd}")
+                        raise EmulatorConnectionError(f"无法启动模拟器: {self.start_cmd}")
 
                 # 使用固定等待时间，避免累加导致过长等待
                 wait_time = min(wait_base, max_wait)
                 self.logger.info(f"[Emulator] 等待 {wait_time} 秒...")
                 time.sleep(wait_time)
 
-        # 最后检查一次
+        # 最后检查一次：连接与启动完成都要满足，否则上层会在 system_server
+        # 未就绪时开工，报出一串与被监控对象无关的 AdbShellError
         if self.is_connected(emulator):
-            return True
+            if self.is_android_booted(emulator):
+                return True
+            self.logger.error(
+                f"[Emulator] {emulator} 的 adb 已连接，但 Android 在 {max_retries} 次尝试后仍未启动完成"
+                f"（{ANDROID_BOOT_COMPLETED_PROP} != 1）：这不是脚本问题，"
+                "而是该模拟器实例的用户态没有起来，需要重启实例"
+            )
+            return False
 
         self.logger.error(f"[Emulator] 无法连接 {emulator}")
         return False
