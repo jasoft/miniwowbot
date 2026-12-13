@@ -1279,12 +1279,16 @@ class SoulLandRunner:
             return False
         self.cleared += 1
 
-        logger.info("🔎 回任务清单找下一层「秘境」…")
-        if self.accept_from_list():
+        # 交付时点「接受任务」常已把下一层挂进追踪栏（见 _claim_tracked_item
+        # 注释：弹窗会推进到下一条）。必须先查追踪栏，只有确实没挂上才回清单找：
+        # 直接 accept_from_list() 会在清单里找不到已挂追踪栏的下一层，误判
+        # 「全部打完」提前收工 —— 2026-12-13 定位到的「能打过却停在第 N 层」根因。
+        logger.info("🔎 确认下一层「秘境」是否已接上…")
+        if self.ensure_quest_accepted():
             return True
 
         self.stop_reason = "没有下一层「秘境」任务了"
-        logger.info("🏁 任务清单里已无「秘境」，全部打完")
+        logger.info("🏁 追踪栏与任务清单里都已无「秘境」，全部打完")
         return False
 
     def claim_quest(self) -> bool:
