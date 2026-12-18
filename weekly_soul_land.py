@@ -116,6 +116,7 @@ CHAR_RING_INNER_RATIO, CHAR_RING_OUTER_RATIO = 0.78, 0.99
 CHAR_RING_MIN_WARM = 500  # 环带内「暖色」像素下限
 CHAR_RING_MIN_LUMA = 90  # 环带平均亮度下限
 CHAR_SELECT_ATTEMPTS = 3  # 选中校验失败时的重试次数
+CHAR_FIND_ATTEMPTS = 4  # 角色格未渲染时的重拍次数（每次间隔 2 秒）
 
 # —— 交付弹窗里的「下一层」链路 ——
 # ⚠️ 2026-12-18 真机实测：交付某一层后，弹窗**不关闭**，而是原地换成下一层的详情
@@ -1034,16 +1035,23 @@ class SoulLandRunner:
     def ensure_in_game(self) -> bool:
         """确保游戏处于野外主世界。
 
+        ``--skip-start`` 只表示"不重启游戏"，**不等于**"游戏一定在跑"：模拟器刚被
+        冷启动时游戏还停在桌面，旧实现会在这段空等满 180 秒再报「未进入主世界」。
+        因此跳过重启时也先看一眼前台包名，不是游戏就主动拉起。
+
         Returns:
             bool: 是否就绪。
         """
         if self.skip_start:
             logger.info("跳过重启，直接确认界面…")
+            if not self._game_in_foreground():
+                logger.info("游戏不在前台，直接拉起（跳过重启 ≠ 不启动）")
+                self._launch_game()
         else:
             logger.info("重启游戏…")
             adb("shell", "am", "force-stop", PACKAGE)
             time.sleep(2)
-            adb("shell", "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1")
+            self._launch_game()
 
         started = time.monotonic()
         # 角色选择页可能中途回弹（选错角色 / 加载失败），所以不设"只选一次"的
@@ -1071,6 +1079,36 @@ class SoulLandRunner:
         logger.error("❌ 180 秒内未进入主世界")
         return False
 
+    def _launch_game(self) -> None:
+        """通过 LAUNCHER 意图启动游戏。
+
+        Returns:
+            None
+        """
+        adb("shell", "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1")
+
+    def _game_in_foreground(self) -> bool:
+        """判断游戏当前是否在前台。
+
+        用 ``dumpsys window`` 读 ``mCurrentFocus``。读不到时不报错、返回 ``True``
+        （保守假设游戏在跑），避免在某些 ROM 上因权限/字段差异误拉起正在玩的游戏。
+
+        Returns:
+            bool: 前台包名是否为游戏包。
+        """
+        try:
+            out = adb("shell", "dumpsys", "window", timeout=20)
+        except Exception as exc:  # noqa: BLE001 - 探测失败不该中断主流程
+            logger.warning(f"⚠️ 读取前台窗口失败: {type(exc).__name__}: {exc}")
+            return True
+        for line in out.splitlines():
+            if "mCurrentFocus" in line or "mFocusedApp" in line:
+                if PACKAGE in line:
+                    return True
+                logger.info(f"🔎 当前前台: {line.strip()}")
+                return False
+        return True
+
     def select_character(self, frame: Optional[Frame] = None) -> bool:
         """在角色选择页选中指定职业，确认选中后再点「进入游戏」。
 
@@ -1089,10 +1127,25 @@ class SoulLandRunner:
         Returns:
             bool: 是否已成功选择并点击「进入游戏」。
         """
+        # 角色选择页是**逐步渲染**的：刚拉起游戏时「进入游戏」按钮先出来，
+        # 职业格和名字要再等一两秒（2026-12-18 冷启动实测：按钮已在，名字还没有）。
+        # 所以找不到职业就原地重拍几帧，而不是立刻判失败。
+        target = None
         frame = frame or self.frame.refresh("char_select")
-        target = frame.find(self.char_name)
+        for attempt in range(CHAR_FIND_ATTEMPTS):
+            target = frame.find(self.char_name)
+            if target is not None:
+                break
+            if attempt == CHAR_FIND_ATTEMPTS - 1:
+                break
+            logger.info(f"⏳ 角色格子还在渲染，等 2 秒重拍（{attempt + 1}/{CHAR_FIND_ATTEMPTS}）")
+            time.sleep(2)
+            frame = self.frame.refresh(f"char_select_{attempt + 1}")
         if target is None:
-            logger.error(f"❌ 角色选择页上没找到职业「{self.char_name}」")
+            logger.error(
+                f"❌ 角色选择页上没找到职业「{self.char_name}」"
+                f"（重拍 {CHAR_FIND_ATTEMPTS} 帧）"
+            )
             return False
 
         label_x, label_y = target["center"]
