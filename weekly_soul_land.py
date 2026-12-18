@@ -102,8 +102,37 @@ DUNGEON_GO = (359, 921)  # 副本详情页「前往」
 NAV_BATTLE = (362, 1245)  # 底部导航「战斗」（也用来关面板）
 CHAR_ENTER = (359, 571)  # 角色选择页「进入游戏」
 
+# —— 角色选择页 ——
+# ⚠️ 2026-12-18 踩坑：职业**文字标签**在图标下方，点文字中心只是点到标签，
+# 不会切换角色 —— 脚本"选了战士"却进了上一次选中的萨满祭司，追踪栏自然没有
+# 秘境任务，整轮在「任务清单里没有秘境」处失败。点击点必须上移到图标中心
+# （实测文字中心 (107,786) → 图标中心 (107,726)，偏移 60px）。
+CHAR_ICON_OFFSET_Y = 60
+# 选中态校验：选中的职业图标外圈有一圈金色高亮。实测同一张图里
+# 选中的环带暖色像素 905~958、平均亮度 111~115；未选中的只有 0~5、
+# 平均亮度 72~74 —— 两个量级差得很开，阈值取中间即可。
+CHAR_RING_RADIUS = 52  # 环带检测半径（像素）
+CHAR_RING_INNER_RATIO, CHAR_RING_OUTER_RATIO = 0.78, 0.99
+CHAR_RING_MIN_WARM = 500  # 环带内「暖色」像素下限
+CHAR_RING_MIN_LUMA = 90  # 环带平均亮度下限
+CHAR_SELECT_ATTEMPTS = 3  # 选中校验失败时的重试次数
+
+# —— 交付弹窗里的「下一层」链路 ——
+# ⚠️ 2026-12-18 真机实测：交付某一层后，弹窗**不关闭**，而是原地换成下一层的详情
+# （标题「【秘境】起源之地-史诗12」），底部按钮从「完成」变成「接受任务」。
+# 旧实现交付后固定回「任务清单」找下一层，而清单里根本没有秘境条目 ——
+# 于是每周只打 1 层就报「没有下一层『秘境』任务了」。实测清单里 15 条任务
+# （悬赏/地下城/支线）一条秘境都没有，秘境只能靠这个弹窗推进。
+NEXT_LEVEL_ACCEPT_MAX = 2  # 弹窗里最多连点几次「接受任务」（正常 1 次，留 1 次容错）
+NEXT_LEVEL_TITLE_BOX = (40, 400, 680, 520)  # 弹窗标题行（「【秘境】xx-史诗N」）
+LEVEL_MAX = 14  # 每周史诗共 14 层，超过即认为界面已切换到其它任务，停止本轮
+LEVEL_RETRY_MAX = 1  # 同一层打不过时的重试次数（偶发卡帧 / 秒退会误判灰感叹号）
+
 # —— 识别区域 ——
-TRACK_BOX = (0, 60, 300, 260)  # 左侧任务追踪栏（判「秘境是否已挂上」用）
+# 左侧任务追踪栏。高度按「最多 4 条」给足：每条 57px，第 4 条会落到 y≈353，
+# 旧框只到 260 —— 追踪栏挂满时秘境若排在最后一条就会被漏判成「没有秘境」，
+# 然后去清单里白找 3 轮。上界与下面 TRACK_ITEM_BOX 对齐。
+TRACK_BOX = (0, 60, 300, 390)
 TRACK_MARKERS = ("通关", "史诗")  # 任务条目被 OCR 拆行时的定位词（只用副本无关的稳定词）
 # 「领取任务>>」的搜索框。入口挂在追踪条目**下方**，会随条目数整体下移 ——
 # 2026-12-07 真机实测：0 条 y≈108、1 条 y≈188、3 条 y≈342；**4 条时整条不渲染**
@@ -111,8 +140,8 @@ TRACK_MARKERS = ("通关", "史诗")  # 任务条目被 OCR 拆行时的定位�
 # 于是「3 条也找不到、4 条更没有」，任务清单永远打不开。
 ENTRY_BOX = (0, 60, 290, 430)
 ENTRY_TEXT = "领取任务"
-# 清栏时要知道「追踪栏里都有哪几条」：4 条时最后一条已落到 y≈353，
-# 超出 TRACK_BOX（y≤260），所以单独给一个更高的条目搜索框。
+# 清栏时要知道「追踪栏里都有哪几条」：4 条时最后一条已落到 y≈353。
+# 区域与 TRACK_BOX 对齐；两者都按「最多 4 条」给高度，避免第 4 条漏判。
 TRACK_ITEM_BOX = (0, 60, 300, 390)
 TRACK_ITEM_MARKERS = ("通关", "击败", "史诗", "悬赏")
 # 追踪条目的详情弹窗：标题在 y≈430、按钮在 y≈865（2026-12-07 实拍坐标）
@@ -676,6 +705,11 @@ class SoulLandRunner:
         self.frame = Frame(self.image_dir)
         self.cleared = 0
         self.attempts = 0
+        # 层数记账：周任务是 14 层连续的史诗链，必须知道「打完的是第几层」才能
+        # 判断该继续还是收工。两个值都来自界面文本（追踪栏 / 交付弹窗标题），
+        # 从不自己推算 —— 推算一旦错位就会少打或多打。
+        self.current_level: Optional[int] = None  # 当前挂在追踪栏、准备打的那一层
+        self.completed_level: Optional[int] = None  # 本次交付掉的那一层
         self.deadline = 0.0
         self.stop_reason = ""
 
@@ -724,31 +758,60 @@ class SoulLandRunner:
         return self.finish(0)
 
     def main_loop(self) -> None:
-        """主循环：打一层 → 看感叹号 → 决定继续还是收工。"""
+        """主循环：打一层 → 看感叹号 → 交付并接下一层 → 继续，直到打完或打不过。
+
+        秘境是**连续 14 层**的史诗链，每层的下一层都由交付弹窗直接给出。因此
+        本循环唯一的退出条件是：打不过（含重试仍灰）、层级超界、或硬超时 ——
+        不再靠「任务清单里还有没有下一条」判断（清单里根本没有秘境条目）。
+
+        Returns:
+            None
+        """
         while time.monotonic() < self.deadline:
-            # 如果上一轮打完后任务已完成但没交付，先交付再接下一层
+            # 上一轮战斗结束但还没交付（例如上次运行被超时打断）：先交付再接下一层
             if self.quest_is_claimable():
                 if not self.claim_and_take_next():
                     return
                 continue
 
-            self.attempts += 1
-            logger.info(f"\n⚔️ 第 {self.attempts} 次出击（本轮已通关 {self.cleared} 层）")
-            if not self.goto_fight():
-                self.stop_reason = "无法进入战斗（界面异常）"
+            if self.current_level and self.current_level > LEVEL_MAX:
+                self.stop_reason = f"已到第 {self.current_level} 层，超出每周 {LEVEL_MAX} 层上限"
+                logger.info(f"🏁 {self.stop_reason}")
                 return
 
-            if not self.wait_fight_over():
-                self.stop_reason = "等待战斗结束超时"
-                return
-
-            if self.quest_is_claimable():
-                logger.info("🎉 这一层过了（感叹号已变金黄）")
-                if not self.claim_and_take_next():
+            cleared_this_level = False
+            for retry in range(LEVEL_RETRY_MAX + 1):
+                self.attempts += 1
+                suffix = f"，第 {retry + 1} 次尝试" if retry else ""
+                logger.info(
+                    f"\n⚔️ 第 {self.attempts} 次出击{suffix}"
+                    f"（本轮已通关 {self.cleared} 层，当前第 {self.current_level or '?'} 层）"
+                )
+                if not self.goto_fight():
+                    self.stop_reason = "无法进入战斗（界面异常）"
                     return
-            else:
-                self.stop_reason = "打不过（战斗结束后感叹号仍是灰色）"
-                logger.info("🛑 打不过，本轮结束")
+
+                if not self.wait_fight_over():
+                    self.stop_reason = "等待战斗结束超时"
+                    return
+
+                if self.quest_is_claimable():
+                    cleared_this_level = True
+                    logger.info("🎉 这一层过了（感叹号已变金黄）")
+                    break
+
+                if retry < LEVEL_RETRY_MAX:
+                    # 感叹号是动画元素，理论上可能整段落在暗相位；但更常见的是
+                    # 「战斗开始即被秒」或「刚回野外界面还没刷新」。重试一次成本
+                    # 只有一场自动战斗，比误判收工（漏掉整整一层）划算得多。
+                    logger.warning("⚠️ 感叹号仍是灰色，再打一次确认是否真的打不过")
+                    time.sleep(3)
+                else:
+                    self.stop_reason = "打不过（重试后感叹号仍是灰色）"
+                    logger.info("🛑 打不过，本轮结束")
+                    return
+
+            if cleared_this_level and not self.claim_and_take_next():
                 return
 
         self.stop_reason = f"达到硬超时 {self.max_seconds}s"
@@ -982,26 +1045,131 @@ class SoulLandRunner:
             time.sleep(2)
             adb("shell", "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1")
 
-        # 等角色选择页或主世界出现
         started = time.monotonic()
-        picked = False
+        # 角色选择页可能中途回弹（选错角色 / 加载失败），所以不设"只选一次"的
+        # 标志位：只要页面上还有「进入游戏」，就重新走一遍选角流程。但要有上限 ——
+        # 游戏卡在选角页时无限重选只会把 180 秒预算烧光，还刷一堆无用点击。
+        pick_attempts = 0
         while time.monotonic() - started < 180:
             frame = self.frame.refresh("boot")
             if self.is_field(frame):
                 logger.info("已在野外主世界")
                 return True
-            if not picked and frame.has("进入游戏"):
-                logger.info("到达角色选择页，选择职业并进入游戏")
-                warrior = frame.find(self.char_name)
-                if warrior:
-                    tap(*warrior["center"], wait=1.5)
-                tap(*CHAR_ENTER, wait=3)
-                picked = True
+            if frame.has("进入游戏"):
+                pick_attempts += 1
+                if pick_attempts > 3:
+                    self.stop_reason = "角色选择页反复回弹，未能进入主世界"
+                    logger.error(f"❌ 连续 {pick_attempts - 1} 次进入游戏失败，放弃")
+                    return False
+                logger.info(f"到达角色选择页（第 {pick_attempts} 次尝试）")
+                if not self.select_character(frame):
+                    self.stop_reason = f"角色选择页上找不到职业「{self.char_name}」"
+                    return False
                 continue
             time.sleep(3)
 
         logger.error("❌ 180 秒内未进入主世界")
         return False
+
+    def select_character(self, frame: Optional[Frame] = None) -> bool:
+        """在角色选择页选中指定职业，确认选中后再点「进入游戏」。
+
+        ⚠️ 2026-12-18 踩坑复现：职业名文字标签在图标**下方**，点文字中心
+        只是点到标签文字，角色并不会切换 —— 游戏仍停在原来的角色上。旧实现
+        只点文字中心，于是"选了战士"却进了上次选中的萨满祭司，整轮因为追踪栏
+        没有秘境任务而在「任务清单里没有秘境」处结束。
+
+        现在按 ``auto_dungeon_account.select_character`` 的既有做法点上移
+        60px 的图标，并且**读颜色确认选中环已亮**才进游戏：宁愿多等两秒，
+        也不要带着错角色进游戏（错角色 = 整轮白跑）。
+
+        Args:
+            frame: 角色选择页的帧；``None`` 时重新截图。
+
+        Returns:
+            bool: 是否已成功选择并点击「进入游戏」。
+        """
+        frame = frame or self.frame.refresh("char_select")
+        target = frame.find(self.char_name)
+        if target is None:
+            logger.error(f"❌ 角色选择页上没找到职业「{self.char_name}」")
+            return False
+
+        label_x, label_y = target["center"]
+        icon_point = (label_x, label_y - CHAR_ICON_OFFSET_Y)
+        logger.info(
+            f"👆 选择职业「{self.char_name}」：点图标 {icon_point}"
+            f"（文字标签在 {target['center']}，点标签不会切换角色）"
+        )
+        tap(*icon_point, wait=2.0)
+
+        for attempt in range(CHAR_SELECT_ATTEMPTS):
+            frame = self.frame.refresh(f"char_selected_{attempt}")
+            if self._character_is_selected(frame.path, frame, icon_point):
+                logger.info(f"✅ 已选中「{self.char_name}」（选中环已亮）")
+                break
+            if attempt == CHAR_SELECT_ATTEMPTS - 1:
+                logger.error(f"❌ {CHAR_SELECT_ATTEMPTS} 次点击后「{self.char_name}」仍未选中")
+                return False
+            logger.warning("⚠️ 选中环没亮，重点一次职业图标")
+            tap(*icon_point, wait=2.0)
+
+        logger.info("👆 点击「进入游戏」")
+        tap(*CHAR_ENTER, wait=3)
+        return True
+
+    def _character_is_selected(
+        self,
+        image_path: Optional[Path],
+        frame: Frame,
+        icon_point: Tuple[int, int],
+    ) -> bool:
+        """判断指定职业图标是否处于选中态（外圈金色高亮）。
+
+        用颜色而不是 OCR：职业名文字在被选中前后完全一样，只有图标外圈的
+        高亮环会变（实测暖色像素 0~5 → 905~958）。
+
+        Args:
+            image_path: 该帧的截图路径（颜色分析用）；``None`` 时退回 OCR。
+            frame: 该帧（找不到职业文字时用来兜底判定）。
+            icon_point: 职业图标中心坐标。
+
+        Returns:
+            bool: 是否已选中。
+        """
+        if image_path is None or not Path(image_path).exists():
+            # 没有截图就只能看文字：至少确认职业标签还在屏幕上
+            return self.char_name in frame.region_text()
+
+        arr = np.asarray(Image.open(image_path).convert("RGB")).astype(np.int16)
+        cx, cy = icon_point
+        r = CHAR_RING_RADIUS
+        if not (r <= cx < arr.shape[1] - r and r <= cy < arr.shape[0] - r):
+            return False
+
+        sub = arr[cy - r : cy + r, cx - r : cx + r]
+        yy, xx = np.mgrid[-r:r, -r:r]
+        dist = np.sqrt(xx**2 + yy**2)
+        ring = (dist > r * CHAR_RING_INNER_RATIO) & (dist < r * CHAR_RING_OUTER_RATIO)
+        pixels = sub[ring]
+        if pixels.size == 0:
+            return False
+
+        warm = int(
+            (
+                (pixels[:, 0] > 170)
+                & (pixels[:, 1] > 140)
+                & (pixels[:, 2] < 150)
+            ).sum()
+        )
+        luma = float(pixels.mean(axis=1).mean())
+        selected = warm >= CHAR_RING_MIN_WARM and luma >= CHAR_RING_MIN_LUMA
+        logger.info(
+            f"🔍 选中环检测: 暖色像素={warm}（阈值 {CHAR_RING_MIN_WARM}），"
+            f"平均亮度={luma:.1f}（阈值 {CHAR_RING_MIN_LUMA}）→ "
+            f"{'已选中' if selected else '未选中'}"
+        )
+        return selected
 
     def is_field(self, frame: Frame) -> bool:
         """判断当前是否为野外主世界。
@@ -1087,12 +1255,20 @@ class SoulLandRunner:
     def ensure_quest_accepted(self) -> bool:
         """确保任务追踪栏里挂着「秘境」。
 
+        追踪栏已经挂着秘境时（最常见：上周停在某一层、或本轮前置任务刚接完），
+        顺手从条目文本里解析出「当前第几层」，主循环据此判断是否已到 14 层上限。
+        追踪栏文本是「通关史诗11-凋零废墟」这种两行拼接，正则容忍中间的换行碎片。
+
         Returns:
             bool: 是否接取成功（或本来就有）。
         """
         frame = self.frame.refresh("quest_check")
         if self.has_quest_in_track(frame):
-            logger.info("任务追踪栏已有「秘境」，直接开打")
+            self.current_level = self._parse_level(frame, TRACK_BOX) or self.current_level
+            logger.info(
+                f"任务追踪栏已有「秘境」"
+                f"（当前第 {self.current_level or '?'} 层），直接开打"
+            )
             return True
         return self.accept_from_list()
 
@@ -1268,27 +1444,68 @@ class SoulLandRunner:
         return claimed
 
     def claim_and_take_next(self) -> bool:
-        """交付已完成的任务，并接取下一层。
+        """交付已完成的任务，并用弹窗里的「接受任务」接下一层。
+
+        秘境是 14 层连续的史诗链：交付后弹窗**不关闭**，原地换成下一层详情
+        （标题「【秘境】起源之地-史诗12」），按钮从「完成」变「接受任务」。
+
+        ⚠️ 旧实现交付后固定回「任务清单」找下一层。2026-12-18 真机复核：
+        清单里 15 条任务（悬赏 / 地下城 / 支线）**一条秘境都没有**，秘境链
+        只能由这个弹窗推进。所以每周都会在这里断掉，只打 1 层就报
+        「没有下一层『秘境』任务了」——这正是「每周都停在同一层」的根因。
 
         Returns:
-            bool: ``True`` 表示已接好下一层可以继续；``False`` 表示本轮结束。
+            bool: ``True`` 表示已接好下一层可以继续；``False`` 表示本轮结束
+                （交付失败、弹窗没给出下一层、或已是最后一层）。
         """
+        # 交付前追踪栏上挂的就是「这一场要打的那层」，先以它为准记账，
+        # 后面若弹窗标题解析出更准确的数字会被覆盖。
+        level_before = self.current_level
         if not self.claim_quest():
             logger.warning("⚠️ 交付任务失败，本轮结束")
             self.stop_reason = "交付任务失败"
             return False
         self.cleared += 1
+        self.completed_level = level_before or self.current_level
+        logger.info(
+            f"✅ 第 {self.completed_level or '?'} 层已交付（本轮累计 {self.cleared} 层，"
+            f"当前第 {self.current_level or '?'} 层）"
+        )
 
-        logger.info("🔎 回任务清单找下一层「秘境」…")
+        # 层数由 claim_quest 从弹窗标题里解析（解析成功时会大于 level_before）。
+        # 已经到第 14 层就没有下一层了，直接收工，不必再等一次空弹窗。
+        if self.completed_level and self.completed_level >= LEVEL_MAX:
+            self.stop_reason = f"已通关第 {LEVEL_MAX} 层，本周秘境全部打完"
+            logger.info(f"🏁 {self.stop_reason}")
+            return False
+        if self.current_level and self.current_level > LEVEL_MAX:
+            self.stop_reason = f"层数 {self.current_level} 超出每周 {LEVEL_MAX} 层，停止"
+            logger.warning(f"⚠️ {self.stop_reason}")
+            return False
+
+        # claim_quest 已经点过「接受任务」；这里确认追踪栏确实挂上了新一层。
+        # 弹窗若没给出下一层（周任务已打完 / 界面异常），追踪栏会是空的。
+        frame = self.frame.refresh("next_level_check")
+        if self.has_quest_in_track(frame):
+            logger.info(f"✅ 已接取第 {self.current_level or '?'} 层，继续出击")
+            return True
+
+        # 兜底：弹窗可能因延迟没渲染出「接受任务」，再回清单试一次（旧路径仍保留，
+        # 若某周游戏改成回清单生成下一层，这里还能救回来）。
+        logger.warning("⚠️ 弹窗没给出下一层，回任务清单兜底查找")
         if self.accept_from_list():
             return True
 
         self.stop_reason = "没有下一层「秘境」任务了"
-        logger.info("🏁 任务清单里已无「秘境」，全部打完")
+        logger.info("🏁 已无下一层「秘境」，本轮结束")
         return False
 
     def claim_quest(self) -> bool:
-        """点击金黄感叹号交付任务，并处理随后的弹窗。
+        """点击金黄感叹号交付任务，并连续处理弹窗（完成 → 接受任务）。
+
+        交付弹窗是**同框换页**的：点「完成」后不关，原地显示下一层并出现
+        「接受任务」。所以这里最多连点 ``NEXT_LEVEL_ACCEPT_MAX`` 次，并记下
+        标题里解析出的层数，供主循环判断「是否已到第 14 层上限」。
 
         Returns:
             bool: 是否成功交付。
@@ -1302,17 +1519,88 @@ class SoulLandRunner:
         logger.info(f"👆 点击金黄感叹号 ({x}, {y})")
         tap(x, y, wait=3)
 
-        # 交付后常连弹「完成」→「接受任务」，最多处理 3 层
+        accepted_levels: set[int] = set()
         for _ in range(3):
             frame = self.frame.refresh("claim_dialog")
+            self._update_level_from_title(frame)
             button = self._find_dialog_button(frame)
             if not button:
                 break
             text, (bx, by) = button
-            logger.info(f"👆 点击「{text}」({bx}, {by})")
+            if text == "接受任务":
+                level = self._parse_level(frame)
+                # 连点「接受任务」有两重风险：一是弹窗已关、同坐标落到野外面板上；
+                # 二是接错任务（这片区域弹窗都是同一个坐标）。所以只有在
+                # 「标题仍是秘境、且层数没接过」时才点。
+                if not self._is_soul_land_dialog(frame) or level is None:
+                    logger.warning("⚠️ 弹窗里的任务不是「秘境」，不点「接受任务」")
+                    break
+                if level in accepted_levels or len(accepted_levels) >= NEXT_LEVEL_ACCEPT_MAX:
+                    logger.info("🛑 弹窗未推进（层数没变），停止连点避免误操作")
+                    break
+                accepted_levels.add(level)
+                self.current_level = level
+                logger.info(f"👆 接取第 {level} 层「接受任务」({bx}, {by})")
+            else:
+                logger.info(f"👆 点击「{text}」({bx}, {by})")
             tap(bx, by, wait=3)
 
         return True
+
+    def _is_soul_land_dialog(self, frame: Frame) -> bool:
+        """当前弹窗是不是「秘境」的详情弹窗。
+
+        秘境弹窗的标题行固定是「【秘境】xx-史诗N」，用它挡住「接错任务」：
+        本区域所有任务弹窗的底部按钮都在同一坐标，光看按钮文字分不出来。
+
+        Args:
+            frame: 当前帧。
+
+        Returns:
+            bool: 标题里同时出现「秘境」与「史诗」时为 ``True``。
+        """
+        text = frame.region_text(NEXT_LEVEL_TITLE_BOX)
+        return QUEST_LIST_KEYWORD in text and QUEST_KEYWORD in text
+
+    def _update_level_from_title(self, frame: Frame) -> None:
+        """从弹窗标题里解析当前层数并记下（解析不到就不动）。
+
+        Args:
+            frame: 含弹窗的当前帧。
+
+        Returns:
+            None
+        """
+        level = self._parse_level(frame)
+        if level:
+            self.current_level = level
+
+    def _parse_level(
+        self,
+        frame: Frame,
+        box: Sequence[int] = NEXT_LEVEL_TITLE_BOX,
+    ) -> Optional[int]:
+        """解析「【秘境】xx-史诗N」/「通关史诗N-xx」里的层数 N。
+
+        标题与追踪条目都常被 OCR 拆行（实测「通关史诗7-聚」+「魂之地」），
+        所以对拼接后的整段文本做正则，而不是逐条匹配。
+
+        正则刻意只吃 1~2 位数字：层数上限就是 14。数字后面要求紧跟「-」或
+        行尾，避免把「史诗」后面的其它数字（伤害、波次）吞进来。
+
+        Args:
+            frame: 当前帧。
+            box: ``(x1, y1, x2, y2)`` 限定搜索区域；默认交付弹窗标题行，
+                追踪栏调用时传 :data:`TRACK_BOX`。
+
+        Returns:
+            Optional[int]: 层数；解析不到返回 ``None``。
+        """
+        text = frame.region_text(box)
+        match = re.search(r"史诗\s*(\d{1,2})(?=\s*[-－—]|\D|$)", text)
+        if not match:
+            return None
+        return int(match.group(1))
 
     def _find_dialog_button(self, frame: Frame) -> Optional[Tuple[str, Tuple[int, int]]]:
         """在弹窗里找可点的确认按钮（完全匹配，避免点到描述文字）。
