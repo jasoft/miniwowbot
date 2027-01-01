@@ -50,6 +50,15 @@ POE_BANNER_PREFIX = "Poe =>"
 ADB_COMMAND_TIMEOUT_SECONDS = 15
 # OCR 服务就绪等待（容器启动需下载/加载模型，原 30 秒明显不够）
 OCR_STARTUP_WAIT_SECONDS = 300
+# OCR ``/health`` 单次探测的读超时（秒）。**必须 ≥ AutoStopProxy 自己的冷启动预算**：
+# 代理收到首个请求后会把连接挂住直到容器就绪（autostopproxy/main.go：
+# waitForPort 最长 30s + waitForHealth 最长 60s = 90s）。客户端先超时就会把
+# 「还在冷启动」写成「OCR 健康检查异常: TimeoutError」的 WARNING，并白跑一趟
+# docker 诊断分支。实测 2026-10~2027-01 共 92 轮：75 轮探测成功耗时 19.4~30.0s
+# （上端被 30s 截断，约四成 ≥28.9s），17 轮（18%）报该 WARNING，且都在随后
+# 0.0~2.1s 内「已就绪」、当天副本全通（2027-01-01：25/25、结果码 0）。
+# 取 100s 留 10s 余量；真 503 / 真超时仍照原样 WARNING。
+OCR_HEALTH_TIMEOUT_SECONDS = 100
 # Docker Desktop 冷启动等待（未运行时自动拉起）
 DOCKER_DESKTOP_WAIT_SECONDS = 300
 DOCKER_POLL_INTERVAL_SECONDS = 5
@@ -934,6 +943,10 @@ def run_poe_stats(logger: logging.Logger) -> bool:
 def check_ocr_health(logger: logging.Logger) -> bool:
     """检查 OCR 服务健康状态。
 
+    该请求本身就会触发 AutoStopProxy 按需拉起容器，代理会把连接挂到容器就绪为止
+    （最长 90s），因此读超时取 :data:`OCR_HEALTH_TIMEOUT_SECONDS`（100s），
+    不能为了「快点失败」而压到代理预算之下 —— 那只会把冷启动误报成异常。
+
     Args:
         logger: 日志对象；失败原因会记在这里（早期实现直接 ``pass``，
         导致 OCR 不可用时磁盘上没有任何线索）。
@@ -943,7 +956,7 @@ def check_ocr_health(logger: logging.Logger) -> bool:
     """
     url = os.getenv("OCR_HEALTH_URL", "http://localhost:8081/health")
     try:
-        with urllib.request.urlopen(url, timeout=30) as response:
+        with urllib.request.urlopen(url, timeout=OCR_HEALTH_TIMEOUT_SECONDS) as response:
             if response.status == 200:
                 return True
             logger.warning(f"⚠️ OCR 健康检查返回 HTTP {response.status}: {url}")
