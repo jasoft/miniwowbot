@@ -112,6 +112,15 @@ EXCHANGE_STATE_READ_RETRY_INTERVAL_SECONDS = 0.8
 EXCHANGE_PROGRESS_PATTERN = re.compile(r"(\d+)\s*/\s*(\d+)")
 EXCHANGE_PROGRESS_IGNORE_KEYWORDS = ("次数",)
 
+# 「/」被 OCR 认成「1」形态时的退化匹配（2027-01-02 真机）。
+# 第 1 行（紫色目标）的「20/40」被读成「Q20140」：前缀噪声同 10-02/10-03，
+# 而分隔符「/」变成了「1」。该行检测到了、锚点（兑换按钮）也齐备，
+# 但文本不含「/」→ 被旧判据丢成非进度项 → 第 1 行状态缺失 →
+# 「未读到第 1 行（紫色目标），本次跳过兑换」，券够了也会白丢一天。
+# 券进度两侧都是两位数（券价 20~50，当前券数 ≤ 每周上限 70），
+# 因此「前缀噪声 + 两位数字 + 1/l/I/| + 两位数字 + 后缀噪声」可安全视作 x/y。
+EXCHANGE_PROGRESS_GLUED_PATTERN = re.compile(r"^\D*(\d{2})[1lI|](\d{2})\D*$")
+
 # 「兑换」按钮与其内部券进度文字的纵坐标最大容差。
 # 实测进度文字就印在按钮内部（按钮文字在上、券进度在下），
 # 两者 y 差约 30px，相邻行的 y 差约 120px，40 足以区分。
@@ -534,6 +543,10 @@ class DailyCollectManager:
     def _parse_exchange_progress(self, text: str) -> tuple[Optional[int], Optional[int]]:
         """解析奖券进度文本。
 
+        优先按 `x/y` 解析；若分隔符「/」被 OCR 认成「1」形态（真机 2027-01-02
+        把「20/40」读成「Q20140」），退化为 :data:`EXCHANGE_PROGRESS_GLUED_PATTERN`
+        解析，但要求 `当前券数 <= 所需券数`，否则判为无法解析（宁可留到下次也不换错）。
+
         Args:
             text: OCR 识别出的文本，例如 `40/40`。
 
@@ -543,9 +556,14 @@ class DailyCollectManager:
         """
         normalized_text = text.replace("O", "0").replace("o", "0").replace(" ", "").strip()
         match = EXCHANGE_PROGRESS_PATTERN.search(normalized_text)
-        if match is None:
-            return None, None
-        return int(match.group(1)), int(match.group(2))
+        if match is not None:
+            return int(match.group(1)), int(match.group(2))
+        glued = EXCHANGE_PROGRESS_GLUED_PATTERN.match(normalized_text)
+        if glued is not None:
+            current_tickets, required_tickets = int(glued.group(1)), int(glued.group(2))
+            if current_tickets <= required_tickets:
+                return current_tickets, required_tickets
+        return None, None
 
     @staticmethod
     def _extract_bbox(item: dict[str, Any]) -> Optional[list[list[int]]]:
@@ -769,6 +787,10 @@ class DailyCollectManager:
 
         干扰项「剩余次数：13/13」同样是 `x/y` 形式，用关键词排除。
 
+        另外「/」被认成「1」的「Q20140」这类（2027-01-02 真机）也要接受，
+        见 :data:`EXCHANGE_PROGRESS_GLUED_PATTERN`；是否真的能解析成合法
+        `(当前, 所需)` 由 :meth:`_parse_exchange_progress` 把关。
+
         Args:
             text: OCR 识别出的文本。
 
@@ -780,7 +802,9 @@ class DailyCollectManager:
             return False
         if any(keyword in normalized for keyword in EXCHANGE_PROGRESS_IGNORE_KEYWORDS):
             return False
-        return EXCHANGE_PROGRESS_PATTERN.search(normalized) is not None
+        if EXCHANGE_PROGRESS_PATTERN.search(normalized) is not None:
+            return True
+        return EXCHANGE_PROGRESS_GLUED_PATTERN.match(normalized) is not None
 
     def _load_fire_tower_exchange_states(self) -> list[EventExchangeItemState]:
         """读取兑换页每一行的兑换状态。
@@ -2421,9 +2445,16 @@ class DailyCollectManager:
         """
         for attempt in range(1, CHEST_VAULT_ENTER_ATTEMPTS + 1):
             back_to_main()
-            if find_text_and_click_safe(
-                "主城", regions=[9], use_cache=False
-            ) and find_text_and_click_safe("宝库", regions=[9], use_cache=False):
+            clicked_main = find_text_and_click_safe("主城", regions=[9], use_cache=False)
+            if not clicked_main:
+                # 2027-01-02 真机：挂机前关宝库时 back_to_main 停在「主城」建筑菜单层
+                # （「礼包」图标在菜单层仍可见，is_main_world() 误以为已在主界面），
+                # 于是菜单层一直开着。此时底部「主城」页签是高亮态（白字金底），
+                # OCR 完全读不到（错误截图离线复跑 34 条文本里没有「主城」，
+                # 但「宝库」以 0.999 置信度读出）。菜单里的「宝库」本就可直接点击，
+                # 所以「主城」读不到时退一步直接找「宝库」，不要因高亮页签读不到就放弃。
+                self.logger.info("ℹ️ 未读到「主城」页签，尝试直接点击主城菜单里的「宝库」")
+            if find_text_and_click_safe("宝库", regions=[9], use_cache=False):
                 return True
             if attempt < CHEST_VAULT_ENTER_ATTEMPTS:
                 self.logger.warning(

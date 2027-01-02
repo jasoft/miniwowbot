@@ -297,6 +297,7 @@ def test_read_chest_stock_retries_after_partial_ocr(monkeypatch):
     """
     manager, calls = _make_manager(monkeypatch, texts=VAULT_PANEL_TEXTS)
     tries = {"主城": 0}
+    grid_open = {"value": False}
     cache_flags: list = []
 
     def flaky_find_and_click(text, **kwargs):
@@ -304,7 +305,13 @@ def test_read_chest_stock_retries_after_partial_ocr(monkeypatch):
         cache_flags.append(kwargs.get("use_cache"))
         if text == "主城":
             tries["主城"] += 1
-            return tries["主城"] > 1  # 第一次残缺结果里没有「主城」
+            clicked = tries["主城"] > 1  # 第一次残缺结果里没有「主城」
+            if clicked:
+                grid_open["value"] = True
+            return clicked
+        if text == "宝库":
+            # 主城菜单没展开时「宝库」本就不在屏幕上（见 2027-01-02 兜底路径）
+            return grid_open["value"]
         return True
 
     monkeypatch.setattr(auto_dungeon_daily, "find_text_and_click_safe", flaky_find_and_click)
